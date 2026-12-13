@@ -69,6 +69,7 @@ PENDING = {
 
 
 def query_json(prolog, predicate, data=None):
+    # Send an optional JSON argument to Prolog and decode its single reply.
     encoded = json.dumps(data, allow_nan=False, ensure_ascii=False)
     argument = json.dumps(encoded, ensure_ascii=False) + ", " if data is not None else ""
     results = list(prolog.query(f"{predicate}({argument}Reply)"))
@@ -78,6 +79,7 @@ def query_json(prolog, predicate, data=None):
 
 
 def choose(prompt, choices, *, multiple=False, read=input):
+    # Show a numbered menu and validate the selected option numbers.
     print(prompt)
     for index, value in enumerate(choices, 1):
         print(f"  {index}. {LABELS.get(value, value.capitalize())}")
@@ -93,6 +95,7 @@ def choose(prompt, choices, *, multiple=False, read=input):
 
 
 def read_address(read):
+    # Keep prompting until the user enters a starting address or intersection.
     while True:
         address = read(PROMPTS["start_place"] + " ").strip()
         if address:
@@ -101,6 +104,7 @@ def read_address(read):
 
 
 def read_minutes(prompt, read, *, minimum, maximum):
+    # Read a whole number of minutes within the limits for this question.
     while True:
         try:
             minutes = int(read(prompt + " "))
@@ -112,7 +116,7 @@ def read_minutes(prompt, read, *, minimum, maximum):
 
 
 def good_friday(day):
-    # Gregorian computus. Compare against the Easter Sunday in this year.
+    # Flag Good Friday closures by calculating Gregorian Easter and subtracting two days.
     year = day.year
     century, remainder = divmod(year, 100)
     leap_centuries, century_remainder = divmod(century, 4)
@@ -129,6 +133,7 @@ def good_friday(day):
 
 
 def choose_date(weekday, period, now):
+    # Choose the next occurrence of the weekday with time left in the requested period.
     number = WEEKDAYS.index(weekday)
     date = now.date() + timedelta(days=(number - now.weekday()) % 7)
     if date == now.date() and now.hour >= PERIODS[period][1]:
@@ -137,6 +142,7 @@ def choose_date(weekday, period, now):
 
 
 def calendar_fields(visit_date, now):
+    # Supply calendar details and the earliest possible departure for Prolog's rules.
     first_minute = 0
     if visit_date == now.date():
         first_minute = now.hour * 60 + now.minute + (1 if now.second or now.microsecond else 0)
@@ -151,6 +157,7 @@ def calendar_fields(visit_date, now):
 
 
 def choose_schedule(prolog, interests, days, periods, now, read):
+    # Offer only day and period combinations with a possible match in the knowledge base.
     slots = []
     for weekday in days:
         for period in periods:
@@ -172,6 +179,7 @@ def choose_schedule(prolog, interests, days, periods, now, read):
 
 
 def ask_questions(prolog, read=input):
+    # Follow Prolog's next-question choices, then gather travel details for viable places.
     schema = {
         item["name"]: item["choices"] for item in query_json(prolog, "askables_json")["askables"]
     }
@@ -205,11 +213,8 @@ def ask_questions(prolog, read=input):
     return plan, visit_date, venues
 
 
-def route_modes(answers):
-    return ["walk"] if answers["transport"] == "walk_only" else ["walk", "transit"]
-
-
 def request_json(url, parameters):
+    # Send a query to the city service and decode its JSON response.
     request = Request(
         f"{url}?{urlencode(parameters)}",
         headers={"User-Agent": "CS152-Buenos-Aires-Expert-System/1.0", "Accept": "application/json"},
@@ -219,7 +224,7 @@ def request_json(url, parameters):
 
 
 def geocode_address(address):
-    # USIG calls this local, metre-based projection GKBA.
+    # Resolve an address or intersection to the city's metre-based GKBA coordinates.
     address = re.sub(r"\s+and\s+", " y ", address, flags=re.I)
     query = re.sub(r",\s*(?:ciudad(?: aut[oó]noma)? de )?buenos aires(?:,\s*argentina)?\s*$",
                    ", CABA", address, flags=re.I)
@@ -244,6 +249,7 @@ def geocode_address(address):
 
 
 def choose_origin(address, read):
+    # Resolve the starting address and let the user choose among ambiguous matches.
     while address:
         try:
             matches = geocode_address(address)
@@ -267,6 +273,7 @@ def choose_origin(address, read):
 
 
 def transit_walk_minutes(steps):
+    # Estimate walking minutes from the distances in a detailed transit plan.
     if not isinstance(steps, list) or not all(isinstance(step, dict) for step in steps):
         return None
     if not any(step.get("type") == "Board" for step in steps):
@@ -285,6 +292,7 @@ def transit_walk_minutes(steps):
 
 
 def city_routes(origin, destination, mode, walk_limit=0):
+    # Fetch one-way routes and extract distance, total time, and walking time.
     mode_parameter, plan_type = ROUTE_MODES[mode]
     result_limit = 5
     response = request_json(USIG_ROUTER, {
@@ -335,6 +343,7 @@ def city_routes(origin, destination, mode, walk_limit=0):
 
 
 def lookup_routes(origin, destination, mode, walk_limit=0):
+    # Handle trips to the same point and distinguish failed lookups from empty results.
     if origin == destination:
         return [(0.0, 0, 0)] if mode == "walk" else []
     try:
@@ -344,27 +353,31 @@ def lookup_routes(origin, destination, mode, walk_limit=0):
 
 
 def get_routes(answers, venues, read=input):
+    # Collect route estimates from the starting address for Prolog to evaluate.
     print("\nCalculating one-way routes with Buenos Aires city services…", flush=True)
     origin = choose_origin(answers["start_place"], read)
     if origin is None:
         return []
 
     # Venues can share an entrance. Look up each distinct point and mode once.
+    modes = ("walk",) if answers["transport"] == "walk_only" else ("walk", "transit")
+    walk_limit = answers["max_walk_minutes"]
     queries = {}
     results = []
     for venue in venues:
         if venue["routing_point"] is None:
             continue
         point = tuple(venue["routing_point"])
-        for mode in route_modes(answers):
-            if mode == "walk" and answers["max_walk_minutes"] == 0 and point != origin:
+        for mode in modes:
+            if mode == "walk" and walk_limit == 0 and point != origin:
                 results.append({"id": venue["id"], "mode": mode, "status": "no_route"})
             else:
                 queries.setdefault((point, mode), []).append(venue["id"])
 
     def lookup(key):
+        # Look up one destination and mode using the shared origin and walking limit.
         point, mode = key
-        return lookup_routes(origin, point, mode, answers["max_walk_minutes"])
+        return lookup_routes(origin, point, mode, walk_limit)
 
     with ThreadPoolExecutor(max_workers=3) as pool:
         for (point, mode), estimates in zip(queries, pool.map(lookup, queries)):
@@ -380,6 +393,7 @@ def get_routes(answers, venues, read=input):
 
 
 def measure_walks(edges):
+    # Fetch walking estimates for the candidate legs between itinerary stops.
     # Different venue IDs may use the same public entrance. Share the lookup.
     by_points = {}
     for edge in edges:
@@ -400,6 +414,7 @@ def measure_walks(edges):
 
 
 def offer_itinerary(prolog, plan, read):
+    # Ask about extra stops when feasible, then fetch the walks needed to build a plan.
     request = {**plan, "walks": []}
     options = query_json(prolog, "itinerary_json", request)
     if not options["walks"]:
@@ -418,6 +433,7 @@ def offer_itinerary(prolog, plan, read):
 
 
 def price_text(centavos):
+    # Format admission as free, a peso amount, or a price to check with the venue.
     if centavos is None:
         return "check venue"
     if centavos == 0:
@@ -426,11 +442,13 @@ def price_text(centavos):
 
 
 def clock_text(minutes):
+    # Turn minutes since midnight into a 24-hour clock time.
     hour, minute = divmod(minutes, 60)
     return f"{hour:02d}:{minute:02d}"
 
 
 def travel_text(route):
+    # Summarize travel time with the walking portion and distance when available.
     details = [f"{route['travel_min']} min"]
     if route["mode"] == "transit":
         walking = route["walking_min"]
@@ -441,6 +459,7 @@ def travel_text(route):
 
 
 def show_itinerary(itinerary):
+    # Display the selected stops, walks, waiting time, and total admission.
     if itinerary is None:
         print("No additional stop could be verified within your walking, time, and budget limits.")
         return
@@ -471,6 +490,7 @@ def show_itinerary(itinerary):
 
 
 def show_results(results, visit_date):
+    # Print ranked recommendations and explain which conditional matches need verification.
     if visit_date is not None:
         print(f"\nVisit date: {visit_date:%A %d %B %Y}")
     for status, title in (("recommended", "Recommendations"), ("conditional", "Matches to verify")):
@@ -499,6 +519,7 @@ def show_results(results, visit_date):
 
 
 def run(read=None, *, engine=None):
+    # Run the full consultation and return the ranked results.
     read = input if read is None else read
     results = []
     try:

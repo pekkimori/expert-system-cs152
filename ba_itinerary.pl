@@ -1,8 +1,11 @@
 % Optional walking itineraries. The initial trip is planned by ba_rules.pl.
 
+% Set the maximum walking distance between consecutive stops.
 maximum_walk_metres(1000).
+% Set the maximum number of stops in the itinerary.
 maximum_stops(3).
 
+% Return the best itinerary so far and the walking routes still worth checking.
 itinerary_json(RequestJson, ResultJson) :-
     atom_json_dict(RequestJson, Request, [value_string_as(atom)]),
     ranked_recommendations(Request, Recommendations),
@@ -13,6 +16,7 @@ itinerary_json(RequestJson, ResultJson) :-
     outstanding_walks(Request, Later, States, Walks),
     atom_json_dict(ResultJson, _{itinerary: Itinerary, walks: Walks}, []).
 
+% Start one possible itinerary at each confirmed recommendation with coordinates.
 starting_states(Recommendations, Starts) :-
     findall(State,
             (nth0(Rank, Recommendations, Venue),
@@ -21,6 +25,7 @@ starting_states(Recommendations, Starts) :-
              first_stop(Venue, Rank, State)),
             Starts).
 
+% Initialize the itinerary's departure, first visit, deadline, and admission cost.
 first_stop(Venue, Rank, State) :-
     Departure is Venue.arrival - Venue.travel_min,
     Finish is Venue.arrival + Venue.visit_min,
@@ -32,6 +37,7 @@ first_stop(Venue, Rank, State) :-
                       deadline: Deadline, cost: Cost, unpriced: Unpriced, walked: 0,
                       interests: [Venue.interest], matching_stops: 1, rank: Rank}.
 
+% Find possible later stops across all interests and arrival periods.
 subsequent_venues(Request, Venues) :-
     askable(interest, AllInterests),
     append(Request.interest, AllInterests, InterestsWithDuplicates),
@@ -41,6 +47,7 @@ subsequent_venues(Request, Venues) :-
             subsequent_venue(LaterPlan, Venue),
             Venues).
 
+% Require known visit details and account for both schedules if holiday status is unknown.
 subsequent_venue(Plan, Venue) :-
     venue_hypothesis(Plan, Id, Usual),
     Usual.pending == [],
@@ -58,11 +65,13 @@ subsequent_venue(Plan, Venue) :-
     ;   Venue = Usual
     ).
 
+% Add known admission fees and flag any fee that is still unknown.
 add_fee(null, Cost, _, Cost, yes).
 add_fee(Fee, Cost, Flag, Total, Flag) :-
     number(Fee),
     Total is Cost + Fee.
 
+% Keep the current plan or extend it recursively using a measured walk.
 walking_plan(_, _, State, State).
 walking_plan(Plan, Venues, State, Final) :-
     potential_next(Plan, Venues, State, From, Next, _),
@@ -73,6 +82,7 @@ walking_plan(Plan, Venues, State, Final) :-
     extend_plan(Plan, State, Next, Walk.minutes, Walk.metres, Extended),
     walking_plan(Plan, Venues, Extended, Final).
 
+% Find nearby unvisited stops that could fit before requesting walking directions.
 potential_next(Plan, Venues, State, From, To, StraightLine) :-
     length(State.stops, Count),
     maximum_stops(MaxStops),
@@ -90,6 +100,7 @@ potential_next(Plan, Venues, State, From, To, StraightLine) :-
     % Reject impossible time/budget combinations before requesting a route.
     extend_plan(Plan, State, To, 0, 0, _).
 
+% Add a stop if walking, waiting, the visit, and admission fit the limits.
 extend_plan(Plan, State, Venue, WalkMinutes, WalkMetres, Extended) :-
     WalkMinutes =< Plan.max_walk_minutes,
     Reached is State.finished + WalkMinutes,
@@ -114,6 +125,7 @@ extend_plan(Plan, State, Venue, WalkMinutes, WalkMetres, Extended) :-
                finished: Finish, cost: Total, unpriced: Unpriced, walked: Walked,
                interests: Interests, matching_stops: MatchingStops}, State, Extended).
 
+% Choose the plan with the most stops, then prefer interest coverage and less travel.
 best_itinerary(States, Itinerary) :-
     findall(key(MoreStops, MoreInterests, MoreMatchingStops, Elapsed, Walked, Rank)-State,
             (member(State, States), length(State.stops, Count), Count >= 2,
@@ -128,6 +140,7 @@ best_itinerary(States, Itinerary) :-
     ;   Itinerary = null
     ).
 
+% Prioritize possible walking legs that have yet to be checked.
 outstanding_walks(Plan, Venues, States, Walks) :-
     findall(key(MoreStops, Rank, Distance)-Edge,
             (member(State, States),
