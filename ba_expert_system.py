@@ -1,0 +1,353 @@
+"""Interactive Python front end for the Buenos Aires Prolog knowledge base."""
+
+from calendar import monthrange
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
+import json
+import math
+import re
+from urllib.error import URLError
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
+from zoneinfo import ZoneInfo
+
+from ba_runtime import start_engine
+
+BUENOS_AIRES = ZoneInfo("America/Argentina/Buenos_Aires")
+USIG_GEOCODER = "https://servicios.usig.buenosaires.gob.ar/normalizar/"
+USIG_ROUTER = "https://recorridos.usig.buenosaires.gob.ar/2.0/consultar_gba"
+ROUTING_SOURCE = "https://usig.buenosaires.gob.ar/"
+ROUTE_MODES = {"walk": ("pie", "walk"), "transit": ("transporte", "transporte_publico")}
+HTTP_ERRORS = (URLError, OSError, ValueError)
+ROUTE_ERRORS = HTTP_ERRORS + (KeyError, TypeError)
+PERIODS = {"morning": (8, 12), "afternoon": (12, 18), "evening": (18, 24)}
+WEEKDAYS = "monday tuesday wednesday thursday friday saturday sunday".split()
+PROMPTS = {
+    "interest": "What would you like to do? Enter one or more option numbers, separated by commas.",
+    "day": "Which day of the week do you want to go?",
+    "time_of_day": "When would you like to arrive?",
+    "time_available": "How much total time do you have for the trip there and the visit?",
+    "budget": "What is your admission budget per adult?",
+    "start_place": "What street address or intersection are you starting from in Buenos Aires?",
+    "max_travel": "How far can you travel one way, in km?",
+    "walk_only": "Do you want to walk the whole way? Choose No to allow walking or public transit.",
+    "setting": "Do you want an indoor or outdoor visit?",
+}
+LABELS = {
+    "museum_art": "Museums and art",
+    "history_architecture": "History and architecture",
+    "park_nature": "Parks and nature",
+    "market_shopping": "Markets and shopping",
+    "performing_arts": "Performing arts",
+    "food_culture": "Food culture",
+    "morning": "Morning (08:00–12:00)", "afternoon": "Afternoon (12:00–18:00)",
+    "evening": "Evening (18:00–midnight)",
+    "under_2h": "Under 2 hours", "under_4h": "Under 4 hours",
+    "half_day": "Half day (up to 6 hours)", "full_day": "Full day (up to 8 hours)",
+    "free": "Free entry", "low": "Under US$5", "medium": "Up to US$15",
+    "high": "No admission price cap",
+}
+PENDING = {
+    "confirm_holiday_hours": "confirm opening on the holiday",
+    "confirm_schedule": "confirm a visit slot on the venue calendar",
+    "confirm_visitor_price": "confirm adult visitor admission",
+    "confirm_setting": "confirm the visit can stay in your preferred setting",
+    "confirm_route": "check the distance and travel time",
+    "confirm_activity": "confirm a session for your selected activity",
+}
+
+
+def query_json(prolog, predicate, data=None):
+    encoded = json.dumps(data, allow_nan=False, ensure_ascii=False)
+    argument = json.dumps(encoded, ensure_ascii=False) + ", " if data is not None else ""
+    results = list(prolog.query(f"{predicate}({argument}Reply)"))
+    if len(results) != 1:
+        raise RuntimeError(f"{predicate} should return exactly one answer.")
+    return json.loads(results[0]["Reply"])
+
+
+def choose(prompt, choices, *, multiple=False, read=input):
+    print(prompt)
+    for index, value in enumerate(choices, 1):
+        print(f"  {index}. {LABELS.get(value, value.capitalize())}")
+    while True:
+        try:
+            numbers = [int(piece) for piece in read("> ").split(",")]
+            if all(1 <= number <= len(choices) for number in numbers) and (multiple or len(numbers) == 1):
+                selected = [choices[number - 1] for number in dict.fromkeys(numbers)]
+                return selected if multiple else selected[0]
+        except ValueError:
+            pass
+        print("Enter a listed option number." if not multiple else "Enter listed option numbers, separated by commas.")
+
+
+def read_address(read):
+    while True:
+        address = read(PROMPTS["start_place"] + " ").strip()
+        if address:
+            return address
+        print("Enter an address or named starting point.")
+
+
+def read_limit(read):
+    while True:
+        try:
+            kilometres = float(read(PROMPTS["max_travel"] + " ").lower().removesuffix("km").strip().replace(",", "."))
+            if math.isfinite(kilometres) and kilometres > 0:
+                return kilometres
+        except ValueError:
+            pass
+        print("Enter a positive number, such as 3.5.")
+
+
+def good_friday(day):
+    # Gregorian computus. Compare against the Easter Sunday in this year.
+    year = day.year
+    century, remainder = divmod(year, 100)
+    leap_centuries, century_remainder = divmod(century, 4)
+    solar = (century + 8) // 25
+    lunar = (century - solar + 1) // 3
+    golden = year % 19
+    epact = (19 * golden + century - leap_centuries - lunar + 15) % 30
+    leap_years, year_remainder = divmod(remainder, 4)
+    weekday_adjustment = (32 + 2 * century_remainder + 2 * leap_years - epact - year_remainder) % 7
+    correction = (golden + 11 * epact + 22 * weekday_adjustment) // 451
+    month, day_index = divmod(epact + weekday_adjustment - 7 * correction + 114, 31)
+    easter = day.replace(month=month, day=day_index + 1)
+    return day == easter - timedelta(days=2)
+
+
+def choose_date(weekday, period, now):
+    number = WEEKDAYS.index(weekday)
+    date = now.date() + timedelta(days=(number - now.weekday()) % 7)
+    if date == now.date() and now.hour >= PERIODS[period][1]:
+        date += timedelta(days=7)
+    return date
+
+
+def calendar_fields(visit_date, now):
+    first_minute = 0
+    if visit_date == now.date():
+        first_minute = now.hour * 60 + now.minute + (1 if now.second or now.microsecond else 0)
+    return {
+        "year": visit_date.year,
+        "month": visit_date.month,
+        "day_of_month": visit_date.day,
+        "days_in_month": monthrange(visit_date.year, visit_date.month)[1],
+        "good_friday": "yes" if good_friday(visit_date) else "no",
+        "first_minute": first_minute,
+    }
+
+
+def ask_questions(prolog, read=input):
+    schema = {
+        item["name"]: item["choices"] for item in query_json(prolog, "askables_json")["askables"]
+    }
+    answers = {}
+    for key in ("interest", "day", "time_of_day"):
+        answers[key] = choose(PROMPTS[key], schema[key], multiple=key == "interest", read=read)
+    now = datetime.now(BUENOS_AIRES)
+    visit_date = choose_date(answers["day"], answers["time_of_day"], now)
+    holiday_prompt = f"Is {visit_date:%A %d %B %Y} a public holiday for this visit?"
+    answers["holiday"] = choose(holiday_prompt, schema["holiday"], read=read)
+    for key in ("time_available", "budget", "setting"):
+        answers[key] = choose(PROMPTS[key], schema[key], read=read)
+    answers.update(calendar_fields(visit_date, now))
+    venues = query_json(prolog, "preview_json", answers)["candidates"]
+    if venues:
+        answers["start_place"] = read_address(read)
+        answers["max_travel"] = read_limit(read)
+        answers["walk_only"] = choose(PROMPTS["walk_only"], schema["walk_only"], read=read)
+    return answers, visit_date, venues
+
+
+def route_modes(answers):
+    return ["walk"] if answers["walk_only"] == "yes" else ["walk", "transit"]
+
+
+def request_json(url, parameters):
+    request = Request(
+        f"{url}?{urlencode(parameters)}",
+        headers={"User-Agent": "CS152-Buenos-Aires-Expert-System/1.0", "Accept": "application/json"},
+    )
+    with urlopen(request, timeout=8) as response:
+        return json.load(response)
+
+
+def geocode_address(address):
+    # USIG calls this local, metre-based projection GKBA.
+    address = re.sub(r"\s+and\s+", " y ", address, flags=re.I)
+    query = re.sub(r",\s*(?:ciudad(?: aut[oó]noma)? de )?buenos aires(?:,\s*argentina)?\s*$",
+                   ", CABA", address, flags=re.I)
+    if "," not in query:
+        query += ", CABA"
+    response = request_json(USIG_GEOCODER, {
+        "direccion": query, "geocodificar": "true", "srid": 97433, "maxOptions": 5,
+    })
+    options = {}
+    for entry in response.get("direccionesNormalizadas", []):
+        # A street match without an intersection or house number cannot locate the origin.
+        if entry.get("tipo") not in {"calle_altura", "calle_y_calle"}:
+            continue
+        coordinates = entry.get("coordenadas") or {}
+        try:
+            point = (float(coordinates["x"]), float(coordinates["y"]))
+        except (KeyError, ValueError, TypeError):
+            continue
+        if all(math.isfinite(axis) and axis > 0 for axis in point):
+            options[point] = entry["direccion"]
+    return [(label, point) for point, label in options.items()]
+
+
+def choose_origin(address, read):
+    while address:
+        try:
+            matches = geocode_address(address)
+        except HTTP_ERRORS:
+            print("The city address service is unavailable. Route results will stay unverified.")
+            return None
+        if len(matches) == 1:
+            print("Starting point: " + matches[0][0])
+            return matches[0][1]
+        if len(matches) > 1:
+            print("Which starting address did you mean?")
+            for index, (label, _) in enumerate(matches, 1):
+                print(f"  {index}. {label}")
+            answer = read("Enter an option number, or press Enter to try another address: ").strip()
+            if answer.isdigit() and len(answer) == 1 and 1 <= int(answer) <= len(matches):
+                return matches[int(answer) - 1][1]
+        else:
+            print("The city could not locate that address.")
+        address = read("Enter a street and number or intersection, or press Enter to skip routing: ").strip()
+    return None
+
+
+def city_routes(origin, destination, mode):
+    mode_parameter, plan_type = ROUTE_MODES[mode]
+    response = request_json(USIG_ROUTER, {
+        "origen": f"{origin[0]},{origin[1]}",
+        "destino": f"{destination[0]},{destination[1]}",
+        "tipo": mode_parameter, "max_results": 5,
+        "precargar": 0, "gml": "false", "opciones_caminata": 800,
+        "opciones_medios_colectivo": "true", "opciones_medios_subte": "true",
+        "opciones_medios_tren": "true",
+    })
+    planning = response["planning"]
+    if not isinstance(planning, list):
+        raise ValueError("The city returned an invalid route list.")
+    routes = set()
+    found_route = False
+    straight_line = math.dist(origin, destination)
+    for item in planning:
+        plan = json.loads(item) if isinstance(item, str) else item
+        if plan.get("type") == plan_type:
+            found_route = True
+            try:
+                metres, minutes = float(plan["traveled_distance"]), float(plan["tiempo"])
+            except (KeyError, ValueError, TypeError):
+                continue
+            # Some transit alternatives omit distance and report zero. A route
+            # between distinct points must also roughly clear its straight line.
+            if (math.isfinite(metres) and math.isfinite(minutes) and metres > 0
+                    and minutes > 0 and metres >= straight_line * 0.97 - 85):
+                routes.add((metres, math.ceil(minutes)))
+    if found_route and not routes:
+        raise ValueError("The city returned routes without usable measurements.")
+    return sorted(routes, key=lambda route: (route[1], route[0]))
+
+
+def get_routes(answers, venues, read=input):
+    print("\nCalculating one-way routes with Buenos Aires city services…", flush=True)
+    origin = choose_origin(answers["start_place"], read)
+    if origin is None:
+        return []
+
+    # Venues can share an entrance. Look up each distinct point and mode once.
+    # The generous margin around straight-line distance allows for street snapping.
+    limit_metres = answers["max_travel"] * 1000
+    queries = {}
+    results = []
+    for venue in venues:
+        if venue["routing_point"] is None:
+            continue
+        point = tuple(venue["routing_point"])
+        for mode in route_modes(answers):
+            if math.dist(origin, point) > limit_metres * 1.03 + 150:
+                results.append({"id": venue["id"], "mode": mode, "status": "over_distance"})
+            else:
+                queries.setdefault((point, mode), []).append(venue["id"])
+
+    def lookup(key):
+        point, mode = key
+        try:
+            return [(0.0, 0)] if point == origin and mode == "walk" else city_routes(origin, point, mode)
+        except ROUTE_ERRORS:
+            return None
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        for (point, mode), estimates in zip(queries, pool.map(lookup, queries)):
+            if estimates is None:
+                continue
+            for venue_id in queries[point, mode]:
+                route = {"id": venue_id, "mode": mode}
+                if not estimates:
+                    results.append({**route, "status": "no_route"})
+                results.extend({**route, "status": "measured", "metres": metres, "minutes": minutes}
+                               for metres, minutes in estimates)
+    return results
+
+
+def price_text(centavos):
+    if centavos is None:
+        return "check venue"
+    if centavos == 0:
+        return "free"
+    return f"ARS {centavos / 100:,.2f}".removesuffix(".00")
+
+
+def show_results(results, visit_date):
+    print(f"\nVisit date: {visit_date:%A %d %B %Y}")
+    for status, title in (("recommended", "Recommendations"), ("conditional", "Matches to verify")):
+        items = [item for item in results if item["status"] == status]
+        if not items:
+            continue
+        items.sort(key=lambda item: (item.get("travel_min", math.inf), item["name"]))
+        print(f"\n{title}")
+        for item in items:
+            print(f"- {item['name']} ({item['neighborhood']})")
+            if "arrival" in item:
+                hour, minute = divmod(item["arrival"], 60)
+                mode = "walking" if item["mode"] == "walk" else "public transit"
+                print(f"  Arrive around {hour:02d}:{minute:02d}. Estimated {mode} route "
+                      f"{item['metres'] / 1000:.2f} km / {item['travel_min']} min one way.")
+            print(f"  Visit {item['visit_min']}–{item['visit_max']} min. "
+                  f"Adult visitor {price_text(item['visitor_centavos'])}, "
+                  f"resident {price_text(item['resident_centavos'])}.")
+            if item["pending"]:
+                print("  Verify: " + ", ".join(PENDING[reason] for reason in item["pending"]))
+            print(f"  {item['notes']}")
+            print(f"  {item['sources'][0]}")
+    if not results:
+        print("No venue in the KB fits the answers and available route data.")
+    elif any("arrival" in item for item in results):
+        print(f"\nRoute estimates: Buenos Aires USIG. {ROUTING_SOURCE}")
+
+
+def run(read=None, *, engine=None):
+    read = input if read is None else read
+    try:
+        prolog = engine if engine is not None else start_engine()
+        answers, visit_date, venues = ask_questions(prolog, read)
+        results = []
+        if venues:
+            answers["routes"] = get_routes(answers, venues, read)
+            results = query_json(prolog, "recommend_json", answers)["results"]
+    except (EOFError, KeyboardInterrupt):
+        print("\nConsultation stopped.")
+        return []
+    show_results(results, visit_date)
+    return results
+
+
+if __name__ == "__main__":
+    run()
