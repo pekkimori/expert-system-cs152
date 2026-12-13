@@ -84,12 +84,14 @@ potential_next(Plan, Venues, State, From, To, StraightLine) :-
     From.routing_point = [X1, Y1],
     To.routing_point = [X2, Y2],
     StraightLine is sqrt((X1-X2)^2 + (Y1-Y2)^2),
+    (Plan.max_walk_minutes > 0 -> true ; StraightLine =:= 0),
     maximum_walk_metres(MaxWalk),
     StraightLine =< MaxWalk * 1.03 + 150,
     % Reject impossible time/budget combinations before requesting a route.
     extend_plan(Plan, State, To, 0, 0, _).
 
 extend_plan(Plan, State, Venue, WalkMinutes, WalkMetres, Extended) :-
+    WalkMinutes =< Plan.max_walk_minutes,
     Reached is State.finished + WalkMinutes,
     FirstArrival is max(Reached, Venue.first_entry),
     align_entry(Venue.id, FirstArrival, Arrival),

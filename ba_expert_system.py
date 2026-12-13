@@ -18,6 +18,7 @@ USIG_GEOCODER = "https://servicios.usig.buenosaires.gob.ar/normalizar/"
 USIG_ROUTER = "https://recorridos.usig.buenosaires.gob.ar/2.0/consultar_gba"
 ROUTING_SOURCE = "https://usig.buenosaires.gob.ar/"
 ROUTE_MODES = {"walk": ("pie", "walk"), "transit": ("transporte", "transporte_publico")}
+WALK_METRES_PER_MINUTE = 4000 / 60
 HTTP_ERRORS = (URLError, OSError, ValueError)
 ROUTE_ERRORS = HTTP_ERRORS + (KeyError, TypeError)
 PERIODS = {"morning": (8, 12), "afternoon": (12, 18), "evening": (18, 24)}
@@ -29,8 +30,9 @@ PROMPTS = {
     "time_available": "How much time do you have for travel and visiting places?",
     "budget": "What is your admission budget per adult?",
     "start_place": "What street address or intersection are you starting from in Buenos Aires?",
-    "max_travel": "How far can you travel one way, in km?",
-    "walk_only": "Do you want to walk the whole way? Choose No to allow walking or public transit.",
+    "transport": "How would you prefer to get there?",
+    "max_travel_minutes": "How many minutes can you spend getting there one way?",
+    "max_walk_minutes": "Of those, how many minutes are you willing to walk, including to and from transit stops?",
     "setting": "Do you want an indoor or outdoor visit?",
 }
 LABELS = {
@@ -50,13 +52,18 @@ LABELS = {
     "half_day": "Half day (up to 6 hours)", "full_day": "Full day (up to 8 hours)",
     "free": "Free entry", "low": "Under US$5", "medium": "Up to US$15",
     "high": "No admission price cap",
+    "walk_only": "Walk only",
+    "prefer_walk": "Prefer walking, with public transit as a fallback",
+    "fastest": "Whichever is faster within my walking limit",
+    "prefer_transit": "Prefer public transit (bus, subway, or train), with walking as a fallback",
 }
 PENDING = {
     "confirm_holiday_hours": "confirm opening on the holiday",
     "confirm_schedule": "confirm a visit slot on the venue calendar",
     "confirm_visitor_price": "confirm adult visitor admission",
     "confirm_setting": "confirm the visit can stay in your preferred setting",
-    "confirm_route": "check the distance and travel time",
+    "confirm_route": "check whether a route fits your travel and walking limits",
+    "confirm_transit_walk": "check how much walking the transit route requires",
     "confirm_activity": "confirm a session for your selected activity",
 }
 
@@ -93,15 +100,15 @@ def read_address(read):
         print("Enter an address or named starting point.")
 
 
-def read_limit(read):
+def read_minutes(prompt, read, *, minimum, maximum):
     while True:
         try:
-            kilometres = float(read(PROMPTS["max_travel"] + " ").lower().removesuffix("km").strip().replace(",", "."))
-            if math.isfinite(kilometres) and kilometres > 0:
-                return kilometres
+            minutes = int(read(prompt + " "))
+            if minimum <= minutes <= maximum:
+                return minutes
         except ValueError:
             pass
-        print("Enter a positive number, such as 3.5.")
+        print(f"Enter a whole number of minutes from {minimum} to {maximum}.")
 
 
 def good_friday(day):
@@ -187,14 +194,19 @@ def ask_questions(prolog, read=input):
     plan = state["plan"]
     plan["holiday_answered"] = "yes" if "holiday" in answers else "no"
     if venues:
+        plan["transport"] = choose(PROMPTS["transport"], schema["transport"], read=read)
+        travel_limit = read_minutes(PROMPTS["max_travel_minutes"], read, minimum=1, maximum=1440)
+        plan["max_travel_minutes"] = travel_limit
+        plan["max_walk_minutes"] = (
+            travel_limit if plan["transport"] == "walk_only"
+            else read_minutes(PROMPTS["max_walk_minutes"], read, minimum=0, maximum=travel_limit)
+        )
         plan["start_place"] = read_address(read)
-        plan["max_travel"] = read_limit(read)
-        plan["walk_only"] = choose(PROMPTS["walk_only"], schema["walk_only"], read=read)
     return plan, visit_date, venues
 
 
 def route_modes(answers):
-    return ["walk"] if answers["walk_only"] == "yes" else ["walk", "transit"]
+    return ["walk"] if answers["transport"] == "walk_only" else ["walk", "transit"]
 
 
 def request_json(url, parameters):
@@ -254,13 +266,33 @@ def choose_origin(address, read):
     return None
 
 
-def city_routes(origin, destination, mode):
+def transit_walk_minutes(steps):
+    if not isinstance(steps, list) or not all(isinstance(step, dict) for step in steps):
+        return None
+    if not any(step.get("type") == "Board" for step in steps):
+        return None
+    if not any(step.get("type") == "FinishWalking" for step in steps):
+        return None
+    # The detailed plan records walking before each boarding and after the
+    # last ride. The top-level walk field can include duplicate metres.
+    try:
+        legs = [float(step["walked"]) for step in steps if step.get("type") in {"Board", "FinishWalking"}]
+    except (KeyError, TypeError, ValueError):
+        return None
+    if all(math.isfinite(metres) and metres >= 0 for metres in legs):
+        return math.ceil(sum(legs) / WALK_METRES_PER_MINUTE)
+    return None
+
+
+def city_routes(origin, destination, mode, walk_limit=0):
     mode_parameter, plan_type = ROUTE_MODES[mode]
+    result_limit = 5
     response = request_json(USIG_ROUTER, {
         "origen": f"{origin[0]},{origin[1]}",
         "destino": f"{destination[0]},{destination[1]}",
-        "tipo": mode_parameter, "max_results": 5,
-        "precargar": 0, "gml": "false", "opciones_caminata": 800,
+        "tipo": mode_parameter, "max_results": result_limit,
+        "precargar": result_limit if mode == "transit" else 0, "gml": "false",
+        "opciones_caminata": max(800, math.ceil(walk_limit * WALK_METRES_PER_MINUTE)) if mode == "transit" else 800,
         "opciones_medios_colectivo": "true", "opciones_medios_subte": "true",
         "opciones_medios_tren": "true",
     })
@@ -275,24 +307,38 @@ def city_routes(origin, destination, mode):
         if plan.get("type") == plan_type:
             found_route = True
             try:
-                metres, minutes = float(plan["traveled_distance"]), float(plan["tiempo"])
+                minutes = float(plan["tiempo"])
             except (KeyError, ValueError, TypeError):
                 continue
-            # Some transit alternatives omit distance and report zero. A route
-            # between distinct points must also roughly clear its straight line.
-            if (math.isfinite(metres) and math.isfinite(minutes) and metres > 0
-                    and minutes > 0 and metres >= straight_line * 0.97 - 85):
-                routes.add((metres, math.ceil(minutes)))
+            if not math.isfinite(minutes) or minutes <= 0:
+                continue
+            minutes = math.ceil(minutes)
+            try:
+                metres = float(plan["traveled_distance"])
+            except (KeyError, ValueError, TypeError):
+                metres = 0
+            if not (math.isfinite(metres) and metres > 0 and metres >= straight_line * 0.97 - 85):
+                metres = None
+            if mode == "walk":
+                if metres is None:
+                    continue
+                walking = minutes
+            else:
+                walking = transit_walk_minutes(plan.get("plan"))
+                if walking is not None and walking > minutes:
+                    continue
+            routes.add((metres, minutes, walking))
     if found_route and not routes:
         raise ValueError("The city returned routes without usable measurements.")
-    return sorted(routes, key=lambda route: (route[1], route[0]))
+    return sorted(routes, key=lambda route: (route[1], route[2] if route[2] is not None else math.inf,
+                                             route[0] if route[0] is not None else math.inf))
 
 
-def lookup_routes(origin, destination, mode):
-    if mode == "walk" and origin == destination:
-        return [(0.0, 0)]
+def lookup_routes(origin, destination, mode, walk_limit=0):
+    if origin == destination:
+        return [(0.0, 0, 0)] if mode == "walk" else []
     try:
-        return city_routes(origin, destination, mode)
+        return city_routes(origin, destination, mode, walk_limit)
     except ROUTE_ERRORS:
         return None
 
@@ -304,8 +350,6 @@ def get_routes(answers, venues, read=input):
         return []
 
     # Venues can share an entrance. Look up each distinct point and mode once.
-    # The generous margin around straight-line distance allows for street snapping.
-    limit_metres = answers["max_travel"] * 1000
     queries = {}
     results = []
     for venue in venues:
@@ -313,14 +357,14 @@ def get_routes(answers, venues, read=input):
             continue
         point = tuple(venue["routing_point"])
         for mode in route_modes(answers):
-            if math.dist(origin, point) > limit_metres * 1.03 + 150:
-                results.append({"id": venue["id"], "mode": mode, "status": "over_distance"})
+            if mode == "walk" and answers["max_walk_minutes"] == 0 and point != origin:
+                results.append({"id": venue["id"], "mode": mode, "status": "no_route"})
             else:
                 queries.setdefault((point, mode), []).append(venue["id"])
 
     def lookup(key):
         point, mode = key
-        return lookup_routes(origin, point, mode)
+        return lookup_routes(origin, point, mode, answers["max_walk_minutes"])
 
     with ThreadPoolExecutor(max_workers=3) as pool:
         for (point, mode), estimates in zip(queries, pool.map(lookup, queries)):
@@ -330,8 +374,8 @@ def get_routes(answers, venues, read=input):
                 route = {"id": venue_id, "mode": mode}
                 if not estimates:
                     results.append({**route, "status": "no_route"})
-                results.extend({**route, "status": "measured", "metres": metres, "minutes": minutes}
-                               for metres, minutes in estimates)
+                results.extend({**route, "status": "measured", "metres": metres, "minutes": minutes,
+                                "walking_min": walking} for metres, minutes, walking in estimates)
     return results
 
 
@@ -349,7 +393,7 @@ def measure_walks(edges):
                 walk = {"from": origin_id, "to": destination_id}
                 if options:
                     walks.extend({**walk, "status": "measured", "metres": metres, "minutes": minutes}
-                                 for metres, minutes in options)
+                                 for metres, minutes, _ in options)
                 else:
                     walks.append({**walk, "status": "unavailable"})
     return walks
@@ -386,6 +430,16 @@ def clock_text(minutes):
     return f"{hour:02d}:{minute:02d}"
 
 
+def travel_text(route):
+    details = [f"{route['travel_min']} min"]
+    if route["mode"] == "transit":
+        walking = route["walking_min"]
+        details[0] += " (walking time unavailable)" if walking is None else f" including about {walking} min walking"
+    if route["metres"] is not None:
+        details.append(f"{route['metres'] / 1000:.2f} km")
+    return ", ".join(details)
+
+
 def show_itinerary(itinerary):
     if itinerary is None:
         print("No additional stop could be verified within your walking, time, and budget limits.")
@@ -398,8 +452,7 @@ def show_itinerary(itinerary):
                 print(f"  {clock_text(itinerary['departed'])} Start at the first stop.")
             else:
                 mode = "Walk" if venue["mode"] == "walk" else "Take public transit"
-                print(f"  {clock_text(itinerary['departed'])} {mode} to the first stop "
-                      f"({venue['metres'] / 1000:.2f} km, {venue['travel_min']} min).")
+                print(f"  {clock_text(itinerary['departed'])} {mode} to the first stop. {travel_text(venue)}.")
         else:
             print(f"  Walk {stop['walk_metres'] / 1000:.2f} km ({stop['walk_min']} min).")
             if stop["wait_min"]:
@@ -429,10 +482,9 @@ def show_results(results, visit_date):
             print(f"- {item['name']} ({item['neighborhood']})")
             print(f"  Matches {LABELS.get(item['interest'], item['interest'])}.")
             if "arrival" in item:
-                hour, minute = divmod(item["arrival"], 60)
                 mode = "walking" if item["mode"] == "walk" else "public transit"
-                print(f"  Arrive around {hour:02d}:{minute:02d}. Estimated {mode} route "
-                      f"{item['metres'] / 1000:.2f} km / {item['travel_min']} min one way.")
+                print(f"  Arrive around {clock_text(item['arrival'])}. Estimated one-way {mode} route "
+                      f"{travel_text(item)}.")
             print(f"  Visit {item['visit_min']}–{item['visit_max']} min. "
                   f"Adult visitor {price_text(item['visitor_centavos'])}, "
                   f"resident {price_text(item['resident_centavos'])}.")

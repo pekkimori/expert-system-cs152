@@ -13,8 +13,9 @@ askable(time_of_day, [morning, afternoon, evening]).
 askable(time_available, [under_2h, under_4h, half_day, full_day]).
 askable(budget, [free, low, medium, high]).
 askable(start_place, address).
-askable(max_travel, positive_kilometres).
-askable(walk_only, [yes, no]).
+askable(transport, [walk_only, prefer_walk, fastest, prefer_transit]).
+askable(max_travel_minutes, positive_minutes).
+askable(max_walk_minutes, nonnegative_minutes).
 askable(setting, [indoor, outdoor, either]).
 
 % The Python interface reads this schema, and the same data filters every venue.
@@ -243,36 +244,55 @@ candidate(Plan, Candidate) :-
             Options),
     keysort(Options, [_-Candidate|_]).
 
-allowed_mode(yes, walk).
-allowed_mode(no, walk).
-allowed_mode(no, transit).
+transport_mode(walk_only, walk, 0).
+transport_mode(prefer_walk, walk, 0).
+transport_mode(prefer_walk, transit, 1).
+transport_mode(fastest, walk, 0).
+transport_mode(fastest, transit, 0).
+transport_mode(prefer_transit, transit, 0).
+transport_mode(prefer_transit, walk, 1).
 
 % Routes are measurements supplied at run time, never venue facts.
-fit_route(Plan, Candidate, Route, Arrival) :-
+route_in_time(Plan, Candidate, Route, Preference, Arrival) :-
     Route.id == Candidate.id,
-    allowed_mode(Plan.walk_only, Route.mode),
+    transport_mode(Plan.transport, Route.mode, Preference),
     Route.status == measured,
-    Route.metres =< rationalize(Plan.max_travel) * 1000,
+    Route.minutes =< Plan.max_travel_minutes,
     Route.minutes + Candidate.visit_min =< Candidate.time_limit,
     FirstArrival is max(Candidate.first_entry, Plan.first_minute + Route.minutes),
     align_entry(Candidate.id, FirstArrival, Arrival),
     Arrival =< Candidate.last_entry.
 
-measured_mode(Routes, Id, Mode) :-
+% If the walking split is missing, the full journey time is its upper bound.
+walking_bound(Route, Walking) :-
+    (number(Route.walking_min) -> Walking = Route.walking_min ; Walking = Route.minutes).
+
+checked_mode(Routes, Id, Mode) :-
     member(Route, Routes), Route.id == Id, Route.mode == Mode,
-    memberchk(Route.status, [measured, no_route, over_distance]), !.
+    memberchk(Route.status, [measured, no_route]), !.
+
+route_assumption(Plan, Candidate, confirm_transit_walk) :-
+    member(Route, Plan.routes),
+    Route.mode == transit,
+    Route.status == measured,
+    Route.walking_min == null,
+    route_in_time(Plan, Candidate, Route, _, _), !.
+route_assumption(Plan, Candidate, confirm_route) :-
+    \+ forall(transport_mode(Plan.transport, Mode, _), checked_mode(Plan.routes, Candidate.id, Mode)).
 
 evaluate_routes(Plan, Candidate, Result) :-
     findall(Key-(Route-Arrival),
             (member(Route, Plan.routes),
-             fit_route(Plan, Candidate, Route, Arrival),
-             Key = key(Route.minutes, Route.metres, Route.mode)), Options),
+             route_in_time(Plan, Candidate, Route, Preference, Arrival),
+             walking_bound(Route, Walking),
+             Walking =< Plan.max_walk_minutes,
+             Key = key(Preference, Route.minutes, Walking, Route.metres)), Options),
     (   keysort(Options, [_-(Best-Arrival)|_])
     ->  ( Candidate.pending == [] -> Status = recommended ; Status = conditional ),
         put_dict(_{status: Status, mode: Best.mode, metres: Best.metres,
-                   travel_min: Best.minutes, arrival: Arrival}, Candidate, Result)
-    ;   \+ forall(allowed_mode(Plan.walk_only, Mode), measured_mode(Plan.routes, Candidate.id, Mode)),
-        append(Candidate.pending, [confirm_route], Needs),
+                   travel_min: Best.minutes, walking_min: Best.walking_min, arrival: Arrival}, Candidate, Result)
+    ;   route_assumption(Plan, Candidate, Assumption),
+        append(Candidate.pending, [Assumption], Needs),
         put_dict(_{status: conditional, pending: Needs}, Candidate, Result)
     ).
 
