@@ -2,9 +2,11 @@
 :- ensure_loaded(ba_attractions).
 :- use_module(library(http/json)).
 :- use_module(library(lists)).
+:- use_module(library(pairs)).
 
-askable(interest, [museum_art, history_architecture, park_nature, market_shopping,
-                   performing_arts, food_culture]).
+askable(interest, Interests) :-
+    findall(Tag, (venue(_, _, _, _, Tags, _, _, _, _, _), member(Tag, Tags)), All),
+    sort(All, Interests).
 askable(day, [monday, tuesday, wednesday, thursday, friday, saturday, sunday]).
 askable(holiday, [yes, no]).
 askable(time_of_day, [morning, afternoon, evening]).
@@ -13,7 +15,7 @@ askable(budget, [free, low, medium, high]).
 askable(start_place, address).
 askable(max_travel, positive_kilometres).
 askable(walk_only, [yes, no]).
-askable(setting, [indoor, outdoor]).
+askable(setting, [indoor, outdoor, either]).
 
 % The Python interface reads this schema, and the same data filters every venue.
 askables_json(Json) :-
@@ -27,13 +29,62 @@ preview_json(RequestJson, ResultJson) :-
 
 recommend_json(RequestJson, ResultJson) :-
     atom_json_dict(RequestJson, Request, [value_string_as(atom)]),
-    findall(Result, (candidate(Request, Candidate),
-                     evaluate_routes(Request, Candidate, Result)), Results),
+    ranked_recommendations(Request, Results),
     atom_json_dict(ResultJson, _{results: Results}, []).
+
+% Missing preferences are left unrestricted while probing what the KB can offer.
+preview_plan(Answers, Holiday, Plan) :-
+    put_dict(Answers, _{holiday: Holiday, setting: either, budget: high, time_available: full_day}, Plan),
+    Plan.holiday == Holiday.
+
+holiday_candidates(Answers, Holiday, Venues) :-
+    findall(Candidate, (preview_plan(Answers, Holiday, Plan), candidate(Plan, Candidate)), Venues).
+
+schedule_options_json(RequestJson, ResultJson) :-
+    atom_json_dict(RequestJson, Request, [value_string_as(atom)]),
+    findall(Slot,
+            (member(Slot, Request.slots),
+             put_dict(interest, Slot, Request.interest, Answers),
+             once((member(Holiday, [no, yes]), preview_plan(Answers, Holiday, Plan),
+                   candidate(Plan, _)))),
+            Slots),
+    atom_json_dict(ResultJson, _{slots: Slots}, []).
+
+interview_question(Answers, _, _, _, time_available) :-
+    \+ get_dict(time_available, Answers, _), !.
+interview_question(Answers, Venues, _, _, budget) :-
+    \+ get_dict(budget, Answers, _),
+    member(Venue, Venues), Venue.visitor_centavos \== 0, !.
+interview_question(Answers, Venues, _, _, setting) :-
+    \+ get_dict(setting, Answers, _),
+    findall(Setting, (member(Venue, Venues), Setting = Venue.setting), Settings),
+    sort(Settings, [_, _|_]), !.
+interview_question(Answers, _, Normal, Holiday, holiday) :-
+    \+ get_dict(holiday, Answers, _),
+    \+ Normal =@= Holiday, !.
+interview_question(_, _, _, _, none).
+
+interview_json(RequestJson, ResultJson) :-
+    atom_json_dict(RequestJson, Answers, [value_string_as(atom)]),
+    holiday_candidates(Answers, no, Normal),
+    holiday_candidates(Answers, yes, Holiday),
+    append(Normal, Holiday, Possible),
+    (   Possible == []
+    ->  Reply = _{next: none, candidates: [], plan: Answers}
+    ;   interview_question(Answers, Possible, Normal, Holiday, Next),
+        (   Next == none
+        ->  put_dict(Answers, _{holiday: no, setting: either, budget: free}, Plan),
+            findall(Candidate, candidate(Plan, Candidate), Candidates),
+            Reply = _{next: none, candidates: Candidates, plan: Plan}
+        ;   Reply = _{next: Next}
+        )
+    ),
+    atom_json_dict(ResultJson, Reply, []).
 
 period(morning,  480,  720).
 period(afternoon, 720, 1080).
 period(evening, 1080, 1440).
+period(any,        0, 1440).  % Used for optional stops after the requested arrival window.
 
 time_limit(under_2h, 119).
 time_limit(under_4h, 239).
@@ -110,9 +161,10 @@ uncertain_schedule(Id, Plan) :-
 visit_window(Id, Plan, Duration, Start, End, Needs) :-
     \+ (closed_on(Id, Date), calendar_matches(Date, Plan)),
     \+ (Plan.holiday == yes, holiday_policy(Id, closed)),
-    (   known_visit_window(Id, Plan, Duration, Start, End)
-    ->  holiday_issue(Id, Plan, Needs)
-    ;   uncertain_schedule(Id, Plan),
+    (   known_visit_window(Id, Plan, Duration, Start, End),
+        holiday_issue(Id, Plan, Needs)
+    ;   \+ known_visit_window(Id, Plan, Duration, _, _),
+        uncertain_schedule(Id, Plan),
         period(Plan.time_of_day, PeriodStart, PeriodEnd),
         Start is max(PeriodStart, Plan.first_minute),
         End is PeriodEnd - 1,
@@ -137,7 +189,8 @@ budget_fit(Price, Budget, null, null, Needs) :-
     memberchk(Price, [varies, unverified]),
     (Budget == high -> Needs = [] ; Needs = [confirm_visitor_price]).
 
-setting_fit(Setting, Setting, []).
+setting_fit(either, _, []).
+setting_fit(Setting, Setting, []) :- memberchk(Setting, [indoor, outdoor]).
 setting_fit(Setting, mixed, [confirm_setting]) :- memberchk(Setting, [indoor, outdoor]).
 
 interest_window(Id, Interest, Plan, Minimum, Start, End, From, To, Needs) :-
@@ -150,37 +203,45 @@ interest_window(Id, Interest, Plan, Minimum, Start, End, From, To, Needs) :-
     ;   From = Start, To = End, Needs = []
     ).
 
-best_interest(Id, Tags, Plan, Minimum, Start, End, Interest, From, To, Needs) :-
-    findall(key(Count, NegativeEnd, Begin)-visit(Tag, Begin, Finish, Issues),
-            (member(Tag, Plan.interest), memberchk(Tag, Tags),
-             interest_window(Id, Tag, Plan, Minimum, Start, End, Begin, Finish, Issues),
-             length(Issues, Count), NegativeEnd is -Finish),
-            Options),
-    keysort(Options, [_-visit(Interest, From, To, Needs)|_]).
-
-candidate(Plan, Candidate) :-
+% Each hypothesis selects a venue and a specific activity/window. Missing facts
+% produce assumptions. A known contradiction makes the hypothesis fail.
+venue_hypothesis(Plan, Id, Candidate) :-
     venue(Id, Name, Area, Address, Tags, Setting, Minimum, TypicalMax, Booking, Rating),
+    intersection(Plan.interest, Tags, Matches),
+    Matches = [_|_],
     setting_fit(Plan.setting, Setting, SettingNeeds),
     time_limit(Plan.time_available, TimeLimit),
     Minimum =< TimeLimit,
     current_price(Id, Plan, Price),
     budget_fit(Price, Plan.budget, Resident, Visitor, PriceNeeds),
     visit_window(Id, Plan, Minimum, Start, End, TimeNeeds),
-    best_interest(Id, Tags, Plan, Minimum, Start, End, Interest, From, To, InterestNeeds),
+    member(Interest, Matches),
+    interest_window(Id, Interest, Plan, Minimum, Start, End, From, To, InterestNeeds),
     findall(Check, visit_check(Id, Check), Checks),
     evidence(Id, _, _, Notes, Sources),
     (   routing_point(Id, X, Y, _)
     ->  Point = [X, Y]
     ;   Point = null
     ),
-    append([SettingNeeds, PriceNeeds, TimeNeeds, InterestNeeds], Needs),
+    append([SettingNeeds, PriceNeeds, TimeNeeds, InterestNeeds], Assumptions),
+    sort(Assumptions, Needs),
     Candidate = _{id: Id, name: Name, neighborhood: Area, address: Address,
-                  setting: Setting, interest: Interest, routing_point: Point,
+                  setting: Setting, interest: Interest, matches: Matches, routing_point: Point,
                   visit_min: Minimum, visit_max: TypicalMax,
                   time_limit: TimeLimit, booking: Booking, rating: Rating,
                   resident_centavos: Resident, visitor_centavos: Visitor,
                   first_entry: From, last_entry: To, pending: Needs,
                   visit_checks: Checks, notes: Notes, sources: Sources}.
+
+candidate(Plan, Candidate) :-
+    venue(Id, _, _, _, _, _, _, _, _, _),
+    findall(Key-Hypothesis,
+            (venue_hypothesis(Plan, Id, Hypothesis),
+             length(Hypothesis.pending, Count),
+             NegativeEnd is -Hypothesis.last_entry,
+             Key = key(Count, NegativeEnd, Hypothesis.first_entry)),
+            Options),
+    keysort(Options, [_-Candidate|_]).
 
 allowed_mode(yes, walk).
 allowed_mode(no, walk).
@@ -214,3 +275,40 @@ evaluate_routes(Plan, Candidate, Result) :-
         append(Candidate.pending, [confirm_route], Needs),
         put_dict(_{status: conditional, pending: Needs}, Candidate, Result)
     ).
+
+% Abduce the smallest set of conditions that makes each venue a recommendation.
+% Compare all its viable hypotheses after checking the measured routes. Rank
+% proven matches first, then interest coverage, travel time, and venue rating.
+recommendation_key(Recommendation, key(Assumptions, NegativeMatches, Travel, NegativeRating, Id)) :-
+    length(Recommendation.pending, Assumptions),
+    length(Recommendation.matches, Count),
+    NegativeMatches is -Count,
+    (get_dict(travel_min, Recommendation, Travel) -> true ; Travel = 1440),
+    (number(Recommendation.rating) -> NegativeRating is -Recommendation.rating ; NegativeRating = 0),
+    Id = Recommendation.id.
+
+venue_recommendation(Plan, Id, Key, Recommendation) :-
+    findall(Result,
+            (venue_hypothesis(Plan, Id, Hypothesis), evaluate_routes(Plan, Hypothesis, Result)),
+            Explanations),
+    findall(OptionKey-Option,
+            (member(Explanation, Explanations),
+             findall(Tag,
+                     (member(Other, Explanations), subset(Other.pending, Explanation.pending),
+                      Tag = Other.interest),
+                     Tags),
+             sort(Tags, Matches),
+             put_dict(matches, Explanation, Matches, Option),
+             recommendation_key(Option, OptionKey)),
+            Options),
+    keysort(Options, [Key-Recommendation|_]).
+
+ranked_recommendations(Plan, Recommendations) :-
+    findall(Key-Recommendation,
+            (venue(Id, _, _, _, _, _, _, _, _, _),
+             venue_recommendation(Plan, Id, Key, Recommendation)),
+            Options),
+    keysort(Options, Ranked),
+    pairs_values(Ranked, Recommendations).
+
+:- ensure_loaded(ba_itinerary).

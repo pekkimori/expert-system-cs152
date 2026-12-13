@@ -2,7 +2,7 @@
 
 from calendar import monthrange
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 import json
 import math
 import re
@@ -26,7 +26,7 @@ PROMPTS = {
     "interest": "What would you like to do? Enter one or more option numbers, separated by commas.",
     "day": "Which day of the week do you want to go?",
     "time_of_day": "When would you like to arrive?",
-    "time_available": "How much total time do you have for the trip there and the visit?",
+    "time_available": "How much time do you have for travel and visiting places?",
     "budget": "What is your admission budget per adult?",
     "start_place": "What street address or intersection are you starting from in Buenos Aires?",
     "max_travel": "How far can you travel one way, in km?",
@@ -40,6 +40,10 @@ LABELS = {
     "market_shopping": "Markets and shopping",
     "performing_arts": "Performing arts",
     "food_culture": "Food culture",
+    "science": "Science",
+    "sports": "Sports",
+    "events": "Events and exhibitions",
+    "nightlife": "Nightlife",
     "morning": "Morning (08:00–12:00)", "afternoon": "Afternoon (12:00–18:00)",
     "evening": "Evening (18:00–midnight)",
     "under_2h": "Under 2 hours", "under_4h": "Under 4 hours",
@@ -139,26 +143,54 @@ def calendar_fields(visit_date, now):
     }
 
 
+def choose_schedule(prolog, interests, days, periods, now, read):
+    slots = []
+    for weekday in days:
+        for period in periods:
+            date_ = choose_date(weekday, period, now)
+            slots.append({
+                **calendar_fields(date_, now),
+                "day": weekday, "time_of_day": period, "date": date_.isoformat(),
+            })
+    possible = query_json(prolog, "schedule_options_json", {
+        "interest": interests, "slots": slots,
+    })["slots"]
+    if not possible:
+        return None
+    available_days = list(dict.fromkeys(slot["day"] for slot in possible))
+    weekday = choose(PROMPTS["day"], available_days, read=read)
+    matching = [slot for slot in possible if slot["day"] == weekday]
+    period = choose(PROMPTS["time_of_day"], [slot["time_of_day"] for slot in matching], read=read)
+    return next(slot for slot in matching if slot["time_of_day"] == period)
+
+
 def ask_questions(prolog, read=input):
     schema = {
         item["name"]: item["choices"] for item in query_json(prolog, "askables_json")["askables"]
     }
-    answers = {}
-    for key in ("interest", "day", "time_of_day"):
-        answers[key] = choose(PROMPTS[key], schema[key], multiple=key == "interest", read=read)
+    interests = choose(PROMPTS["interest"], schema["interest"], multiple=True, read=read)
     now = datetime.now(BUENOS_AIRES)
-    visit_date = choose_date(answers["day"], answers["time_of_day"], now)
+    slot = choose_schedule(prolog, interests, schema["day"], schema["time_of_day"], now, read)
+    if slot is None:
+        return {}, None, []
+    visit_date = date.fromisoformat(slot.pop("date"))
+    answers = {**slot, "interest": interests}
     holiday_prompt = f"Is {visit_date:%A %d %B %Y} a public holiday for this visit?"
-    answers["holiday"] = choose(holiday_prompt, schema["holiday"], read=read)
-    for key in ("time_available", "budget", "setting"):
-        answers[key] = choose(PROMPTS[key], schema[key], read=read)
-    answers.update(calendar_fields(visit_date, now))
-    venues = query_json(prolog, "preview_json", answers)["candidates"]
+    while True:
+        state = query_json(prolog, "interview_json", answers)
+        key = state["next"]
+        if key == "none":
+            break
+        prompt = holiday_prompt if key == "holiday" else PROMPTS[key]
+        answers[key] = choose(prompt, schema[key], read=read)
+    venues = state["candidates"]
+    plan = state["plan"]
+    plan["holiday_answered"] = "yes" if "holiday" in answers else "no"
     if venues:
-        answers["start_place"] = read_address(read)
-        answers["max_travel"] = read_limit(read)
-        answers["walk_only"] = choose(PROMPTS["walk_only"], schema["walk_only"], read=read)
-    return answers, visit_date, venues
+        plan["start_place"] = read_address(read)
+        plan["max_travel"] = read_limit(read)
+        plan["walk_only"] = choose(PROMPTS["walk_only"], schema["walk_only"], read=read)
+    return plan, visit_date, venues
 
 
 def route_modes(answers):
@@ -256,6 +288,15 @@ def city_routes(origin, destination, mode):
     return sorted(routes, key=lambda route: (route[1], route[0]))
 
 
+def lookup_routes(origin, destination, mode):
+    if mode == "walk" and origin == destination:
+        return [(0.0, 0)]
+    try:
+        return city_routes(origin, destination, mode)
+    except ROUTE_ERRORS:
+        return None
+
+
 def get_routes(answers, venues, read=input):
     print("\nCalculating one-way routes with Buenos Aires city services…", flush=True)
     origin = choose_origin(answers["start_place"], read)
@@ -279,10 +320,7 @@ def get_routes(answers, venues, read=input):
 
     def lookup(key):
         point, mode = key
-        try:
-            return [(0.0, 0)] if point == origin and mode == "walk" else city_routes(origin, point, mode)
-        except ROUTE_ERRORS:
-            return None
+        return lookup_routes(origin, point, mode)
 
     with ThreadPoolExecutor(max_workers=3) as pool:
         for (point, mode), estimates in zip(queries, pool.map(lookup, queries)):
@@ -297,6 +335,44 @@ def get_routes(answers, venues, read=input):
     return results
 
 
+def measure_walks(edges):
+    # Different venue IDs may use the same public entrance. Share the lookup.
+    by_points = {}
+    for edge in edges:
+        points = (tuple(edge["origin"]), tuple(edge["destination"]))
+        by_points.setdefault(points, []).append((edge["from"], edge["to"]))
+    walks = []
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        routes = pool.map(lambda pair: lookup_routes(*pair, "walk"), by_points)
+        for points, options in zip(by_points, routes):
+            for origin_id, destination_id in by_points[points]:
+                walk = {"from": origin_id, "to": destination_id}
+                if options:
+                    walks.extend({**walk, "status": "measured", "metres": metres, "minutes": minutes}
+                                 for metres, minutes in options)
+                else:
+                    walks.append({**walk, "status": "unavailable"})
+    return walks
+
+
+def offer_itinerary(prolog, plan, read):
+    request = {**plan, "walks": []}
+    options = query_json(prolog, "itinerary_json", request)
+    if not options["walks"]:
+        return
+    if choose("Add nearby stops, including other interests, within a 1 km walk of the previous stop?",
+              ["yes", "no"], read=read) == "no":
+        return
+    print("\nChecking walking routes between stops…", flush=True)
+    # Reprioritize after each batch as measured routes make new legs reachable.
+    for _ in range(3):
+        if not options["walks"]:
+            break
+        request["walks"].extend(measure_walks(options["walks"][:16]))
+        options = query_json(prolog, "itinerary_json", request)
+    show_itinerary(options["itinerary"])
+
+
 def price_text(centavos):
     if centavos is None:
         return "check venue"
@@ -305,16 +381,53 @@ def price_text(centavos):
     return f"ARS {centavos / 100:,.2f}".removesuffix(".00")
 
 
+def clock_text(minutes):
+    hour, minute = divmod(minutes, 60)
+    return f"{hour:02d}:{minute:02d}"
+
+
+def show_itinerary(itinerary):
+    if itinerary is None:
+        print("No additional stop could be verified within your walking, time, and budget limits.")
+        return
+    print("\nWalking itinerary")
+    for number, stop in enumerate(itinerary["stops"], 1):
+        venue = stop["venue"]
+        if number == 1:
+            if venue["metres"] == 0 and venue["travel_min"] == 0:
+                print(f"  {clock_text(itinerary['departed'])} Start at the first stop.")
+            else:
+                mode = "Walk" if venue["mode"] == "walk" else "Take public transit"
+                print(f"  {clock_text(itinerary['departed'])} {mode} to the first stop "
+                      f"({venue['metres'] / 1000:.2f} km, {venue['travel_min']} min).")
+        else:
+            print(f"  Walk {stop['walk_metres'] / 1000:.2f} km ({stop['walk_min']} min).")
+            if stop["wait_min"]:
+                print(f"  Wait {stop['wait_min']} min before entry.")
+        print(f"{number}. {clock_text(stop['arrival'])}–{clock_text(stop['finish'])}  "
+              f"{venue['name']} ({venue['neighborhood']})")
+        if venue["booking"] == "required":
+            print("  Check tickets or reservations in advance.")
+        if venue["visit_checks"]:
+            print(f"  {venue['notes']}")
+    admission = price_text(itinerary["cost"])
+    if itinerary["unpriced"] == "yes":
+        admission = "unverified" if itinerary["cost"] == 0 else f"at least {admission}"
+    print(f"Total {itinerary['finished'] - itinerary['departed']} min, "
+          f"{itinerary['deadline'] - itinerary['finished']} min left. Admission per adult: {admission}.")
+
+
 def show_results(results, visit_date):
-    print(f"\nVisit date: {visit_date:%A %d %B %Y}")
+    if visit_date is not None:
+        print(f"\nVisit date: {visit_date:%A %d %B %Y}")
     for status, title in (("recommended", "Recommendations"), ("conditional", "Matches to verify")):
         items = [item for item in results if item["status"] == status]
         if not items:
             continue
-        items.sort(key=lambda item: (item.get("travel_min", math.inf), item["name"]))
         print(f"\n{title}")
         for item in items:
             print(f"- {item['name']} ({item['neighborhood']})")
+            print(f"  Matches {LABELS.get(item['interest'], item['interest'])}.")
             if "arrival" in item:
                 hour, minute = divmod(item["arrival"], 60)
                 mode = "walking" if item["mode"] == "walk" else "public transit"
@@ -335,17 +448,18 @@ def show_results(results, visit_date):
 
 def run(read=None, *, engine=None):
     read = input if read is None else read
+    results = []
     try:
         prolog = engine if engine is not None else start_engine()
         answers, visit_date, venues = ask_questions(prolog, read)
-        results = []
         if venues:
             answers["routes"] = get_routes(answers, venues, read)
             results = query_json(prolog, "recommend_json", answers)["results"]
+        show_results(results, visit_date)
+        if any(item["status"] == "recommended" for item in results):
+            offer_itinerary(prolog, answers, read)
     except (EOFError, KeyboardInterrupt):
         print("\nConsultation stopped.")
-        return []
-    show_results(results, visit_date)
     return results
 
 
