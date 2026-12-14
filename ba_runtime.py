@@ -1,6 +1,5 @@
 """Run PySWIP in a child process with its own SWI-Prolog library path.
-This is just so that the expert system runs smoothly in my machine. 
-I'm not concerned with nor sure what's happening here honestly."""
+Sets up SWI-Prolog and PySWIP and runs queries in a separate process"""
 
 from functools import lru_cache
 from importlib.metadata import PackageNotFoundError, version
