@@ -78,8 +78,10 @@ def query_json(prolog, predicate, data=None):
     return json.loads(results[0]["Reply"])
 
 
-def choose(prompt, choices, *, multiple=False, read=input):
+def choose(prompt, choices, *, multiple=False, read=input, select=None):
     # Show a numbered menu and validate the selected option numbers.
+    if select is not None:
+        return select(prompt, choices, multiple)
     print(prompt)
     for index, value in enumerate(choices, 1):
         print(f"  {index}. {LABELS.get(value, value.capitalize())}")
@@ -156,7 +158,7 @@ def calendar_fields(visit_date, now):
     }
 
 
-def choose_schedule(prolog, interests, days, periods, now, read):
+def choose_schedule(prolog, interests, days, periods, now, read, select=None):
     # Offer only day and period combinations with a possible match in the knowledge base.
     slots = []
     for weekday in days:
@@ -172,20 +174,21 @@ def choose_schedule(prolog, interests, days, periods, now, read):
     if not possible:
         return None
     available_days = list(dict.fromkeys(slot["day"] for slot in possible))
-    weekday = choose(PROMPTS["day"], available_days, read=read)
+    weekday = choose(PROMPTS["day"], available_days, read=read, select=select)
     matching = [slot for slot in possible if slot["day"] == weekday]
-    period = choose(PROMPTS["time_of_day"], [slot["time_of_day"] for slot in matching], read=read)
+    period = choose(PROMPTS["time_of_day"], [slot["time_of_day"] for slot in matching],
+                    read=read, select=select)
     return next(slot for slot in matching if slot["time_of_day"] == period)
 
 
-def ask_questions(prolog, read=input):
+def ask_questions(prolog, read=input, select=None):
     # Follow Prolog's next-question choices, then gather travel details for viable places.
     schema = {
         item["name"]: item["choices"] for item in query_json(prolog, "askables_json")["askables"]
     }
-    interests = choose(PROMPTS["interest"], schema["interest"], multiple=True, read=read)
+    interests = choose(PROMPTS["interest"], schema["interest"], multiple=True, read=read, select=select)
     now = datetime.now(BUENOS_AIRES)
-    slot = choose_schedule(prolog, interests, schema["day"], schema["time_of_day"], now, read)
+    slot = choose_schedule(prolog, interests, schema["day"], schema["time_of_day"], now, read, select)
     if slot is None:
         return {}, None, []
     visit_date = date.fromisoformat(slot.pop("date"))
@@ -197,12 +200,12 @@ def ask_questions(prolog, read=input):
         if key == "none":
             break
         prompt = holiday_prompt if key == "holiday" else PROMPTS[key]
-        answers[key] = choose(prompt, schema[key], read=read)
+        answers[key] = choose(prompt, schema[key], read=read, select=select)
     venues = state["candidates"]
     plan = state["plan"]
     plan["holiday_answered"] = "yes" if "holiday" in answers else "no"
     if venues:
-        plan["transport"] = choose(PROMPTS["transport"], schema["transport"], read=read)
+        plan["transport"] = choose(PROMPTS["transport"], schema["transport"], read=read, select=select)
         travel_limit = read_minutes(PROMPTS["max_travel_minutes"], read, minimum=1, maximum=1440)
         plan["max_travel_minutes"] = travel_limit
         plan["max_walk_minutes"] = (
@@ -248,7 +251,7 @@ def geocode_address(address):
     return [(label, point) for point, label in options.items()]
 
 
-def choose_origin(address, read):
+def choose_origin(address, read, select=None):
     # Resolve the starting address and let the user choose among ambiguous matches.
     while address:
         try:
@@ -260,6 +263,13 @@ def choose_origin(address, read):
             print("Starting point: " + matches[0][0])
             return matches[0][1]
         if len(matches) > 1:
+            if select is not None:
+                choice = select(
+                    "Which starting address did you mean?",
+                    [label for label, _ in matches],
+                    False,
+                )
+                return matches[[label for label, _ in matches].index(choice)][1]
             print("Which starting address did you mean?")
             for index, (label, _) in enumerate(matches, 1):
                 print(f"  {index}. {label}")
@@ -352,10 +362,10 @@ def lookup_routes(origin, destination, mode, walk_limit=0):
         return None
 
 
-def get_routes(answers, venues, read=input):
+def get_routes(answers, venues, read=input, select=None):
     # Collect route estimates from the starting address for Prolog to evaluate.
     print("\nCalculating one-way routes with Buenos Aires city services…", flush=True)
-    origin = choose_origin(answers["start_place"], read)
+    origin = choose_origin(answers["start_place"], read, select)
     if origin is None:
         return []
 
@@ -413,14 +423,14 @@ def measure_walks(edges):
     return walks
 
 
-def offer_itinerary(prolog, plan, read):
+def offer_itinerary(prolog, plan, read, select=None):
     # Ask about extra stops when feasible, then fetch the walks needed to build a plan.
     request = {**plan, "walks": []}
     options = query_json(prolog, "itinerary_json", request)
     if not options["walks"]:
         return
     if choose("Add nearby stops, including other interests, within a 1 km walk of the previous stop?",
-              ["yes", "no"], read=read) == "no":
+              ["yes", "no"], read=read, select=select) == "no":
         return
     print("\nChecking walking routes between stops…", flush=True)
     # Reprioritize after each batch as measured routes make new legs reachable.
@@ -518,19 +528,19 @@ def show_results(results, visit_date):
         print(f"\nRoute estimates: Buenos Aires USIG. {ROUTING_SOURCE}")
 
 
-def run(read=None, *, engine=None):
+def run(read=None, *, engine=None, select=None):
     # Run the full consultation and return the ranked results.
     read = input if read is None else read
     results = []
     try:
         prolog = engine if engine is not None else start_engine()
-        answers, visit_date, venues = ask_questions(prolog, read)
+        answers, visit_date, venues = ask_questions(prolog, read, select)
         if venues:
-            answers["routes"] = get_routes(answers, venues, read)
+            answers["routes"] = get_routes(answers, venues, read, select)
             results = query_json(prolog, "recommend_json", answers)["results"]
         show_results(results, visit_date)
         if any(item["status"] == "recommended" for item in results):
-            offer_itinerary(prolog, answers, read)
+            offer_itinerary(prolog, answers, read, select)
     except (EOFError, KeyboardInterrupt):
         print("\nConsultation stopped.")
     return results
